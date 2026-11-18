@@ -1,4 +1,5 @@
 from flask import current_app, jsonify
+from sqlalchemy.exc import DBAPIError
 from werkzeug.exceptions import HTTPException
 
 from .extensions import db
@@ -19,6 +20,17 @@ def entero(valor, campo, *, por_defecto=None):
         return int(valor)
     except (TypeError, ValueError):
         raise ApiError("datos_invalidos", f"El campo {campo} debe ser un número entero.", 400)
+
+
+def mensaje_de_trigger(error):
+    """(código, mensaje) si el error lo lanzó un trigger con SQLSTATE P0001; si no, None."""
+    orig = getattr(error, "orig", None)
+    if getattr(orig, "sqlstate", None) != "P0001":
+        return None
+    diag = getattr(orig, "diag", None)
+    mensaje = getattr(diag, "message_primary", None) or str(orig).splitlines()[0]
+    codigo = getattr(diag, "message_hint", None) or "regla_de_negocio"
+    return codigo, mensaje
 
 
 def register_error_handlers(app):
@@ -46,6 +58,18 @@ def register_error_handlers(app):
     @app.errorhandler(HTTPException)
     def http_error(error):
         return jsonify(error="error_http", detail=error.description), error.code
+
+    @app.errorhandler(DBAPIError)
+    def regla_de_base_de_datos(error):
+        """Un trigger de PostgreSQL rechazó la operación (RAISE EXCEPTION ... USING ERRCODE 'P0001'):
+        se muestra su mensaje al usuario en lugar de un error interno."""
+        db.session.rollback()
+        regla = mensaje_de_trigger(error)
+        if regla:
+            codigo, mensaje = regla
+            return jsonify(error=codigo, detail=mensaje), 409
+        current_app.logger.exception("Error de base de datos: %s", error)
+        return jsonify(error="error_interno", detail="Ocurrió un error interno. Intente nuevamente."), 500
 
     @app.errorhandler(Exception)
     def unexpected_error(error):

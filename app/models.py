@@ -273,18 +273,27 @@ class HorarioDCSeccion(db.Model):
 
     @property
     def curso(self):
-        try:
-            if self.curso_programado and self.curso_programado.horario_det and self.curso_programado.horario_det.cabecera:
-                cab = self.curso_programado.horario_det.cabecera
-                return Curso.query.filter_by(
-                    cod_fac=cab.cod_fac,
-                    cod_esc=cab.cod_esc,
-                    corr_pe=cab.corr_pe,
-                    cod_curso=self.cod_curso,
-                ).first()
-        except Exception:
-            pass
-        return None
+        # Se memoriza: las pantallas del proceso comparan cada sección con todas las demás (cruces) y,
+        # sin memoria, cada acceso hacía varias consultas (miles por página con ~100 secciones).
+        if "_curso_memo" in self.__dict__:
+            return self.__dict__["_curso_memo"]
+        from flask import g, has_request_context
+
+        memo = g.setdefault("_cursos_por_seccion", {}) if has_request_context() else {}
+        clave = (self.id_horario, self.cod_curso)
+        if clave in memo:
+            c = memo[clave]
+        else:
+            c = None
+            try:
+                cab = db.session.get(HorarioCab, self.id_horario)  # usa el mapa de identidad: una consulta por cabecera
+                if cab:
+                    c = Curso.query.filter_by(cod_fac=cab.cod_fac, cod_esc=cab.cod_esc, corr_pe=cab.corr_pe, cod_curso=self.cod_curso).first()
+            except Exception:
+                c = None
+            memo[clave] = c
+        self.__dict__["_curso_memo"] = c
+        return c
 
     def to_dict(self, curso_dict=None, ocupacion=None):
         if curso_dict is None:
@@ -581,6 +590,125 @@ class SolicitudMensaje(db.Model):
     creado_en = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
 
     autor = relationship("Administrador")
+
+
+# 19. HABILITACIÓN DOCENTE-CURSO: qué cursos puede dictar cada docente.
+# Solo un docente habilitado puede asignarse a una sección del curso. La regla se valida en la API y,
+# en PostgreSQL, también en la base con la función fn_docente_habilitado y el trigger
+# trg_validar_docente_seccion (ver app/logica_bd.py).
+class DocenteCurso(db.Model):
+    __tablename__ = "docente_curso"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["cod_fac", "cod_esc", "corr_pe", "cod_curso"],
+            ["curso.cod_fac", "curso.cod_esc", "curso.corr_pe", "curso.cod_curso"],
+            ondelete="CASCADE",
+        ),
+    )
+    id_docente = db.Column(db.Integer, ForeignKey("administrador.id_admin", ondelete="CASCADE"), primary_key=True)
+    cod_fac = db.Column(db.SmallInteger, primary_key=True)
+    cod_esc = db.Column(db.SmallInteger, primary_key=True)
+    corr_pe = db.Column(db.SmallInteger, primary_key=True)
+    cod_curso = db.Column(db.Integer, primary_key=True)
+    id_otorgado_por = db.Column(db.Integer, ForeignKey("administrador.id_admin", ondelete="SET NULL"))
+    creado_en = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+
+    docente = relationship("Administrador", foreign_keys=[id_docente])
+
+
+# 20. PLANTILLAS DE HORARIO: una programación completa (secciones, turnos, horas, aulas y docentes)
+# guardada para reutilizarla en otro período. Cada rol aplica la parte que le corresponde:
+# el Jefe los horarios (fase 1), el Director los docentes (fase 2) y el Asistente las aulas (fase 3).
+TIPOS_SEMESTRE = {"1": "Semestre impar (-1): ciclos I, III, V, VII, IX", "2": "Semestre par (-2): ciclos II, IV, VI, VIII, X"}
+
+
+class PlantillaHorario(db.Model):
+    __tablename__ = "plantilla_horario"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["cod_fac", "cod_esc", "corr_pe"],
+            ["plan_estudio.cod_fac", "plan_estudio.cod_esc", "plan_estudio.corr_pe"],
+            ondelete="CASCADE",
+        ),
+        CheckConstraint("tipo_semestre IN ('1', '2')", name="ck_plantilla_tipo_semestre"),
+    )
+    id = db.Column(BIGINT, primary_key=True, autoincrement=True)
+    nombre = db.Column(db.String(120), nullable=False, unique=True)
+    descripcion = db.Column(db.String(300))
+    tipo_semestre = db.Column(db.String(1), nullable=False)  # '1' = períodos -1 (ciclos impares), '2' = períodos -2
+    cod_fac = db.Column(db.SmallInteger, nullable=False, default=1)
+    cod_esc = db.Column(db.SmallInteger, nullable=False, default=1)
+    corr_pe = db.Column(db.SmallInteger, nullable=False, default=1)
+    origen = db.Column(db.String(20))  # período del que se guardó (texto: la plantilla sobrevive si el período se elimina)
+    id_autor = db.Column(db.Integer, ForeignKey("administrador.id_admin", ondelete="SET NULL"))
+    creado_en = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+
+    autor = relationship("Administrador")
+    secciones = relationship(
+        "PlantillaSeccion", back_populates="plantilla", cascade="all, delete-orphan",
+        order_by="PlantillaSeccion.semestre_corr, PlantillaSeccion.cod_curso, PlantillaSeccion.cod_seccion",
+    )
+
+
+class PlantillaSeccion(db.Model):
+    __tablename__ = "plantilla_seccion"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["cod_fac", "cod_esc", "corr_pe", "cod_curso"],
+            ["curso.cod_fac", "curso.cod_esc", "curso.corr_pe", "curso.cod_curso"],
+            ondelete="CASCADE",
+        ),
+        UniqueConstraint("id_plantilla", "cod_curso", "cod_seccion", name="uq_plantilla_seccion"),
+        CheckConstraint("turno IN ('M', 'T', 'N')", name="ck_plantilla_seccion_turno"),
+    )
+    id = db.Column(BIGINT, primary_key=True, autoincrement=True)
+    id_plantilla = db.Column(BIGINT, ForeignKey("plantilla_horario.id", ondelete="CASCADE"), nullable=False, index=True)
+    cod_fac = db.Column(db.SmallInteger, nullable=False)
+    cod_esc = db.Column(db.SmallInteger, nullable=False)
+    corr_pe = db.Column(db.SmallInteger, nullable=False)
+    cod_curso = db.Column(db.Integer, nullable=False)
+    semestre_corr = db.Column(db.SmallInteger, nullable=False)
+    cod_seccion = db.Column(db.String(10), nullable=False)
+    turno = db.Column(db.String(1), nullable=False, default="M")
+    cupo = db.Column(db.SmallInteger, nullable=False, default=30)
+    id_docente = db.Column(db.Integer, ForeignKey("administrador.id_admin", ondelete="SET NULL"))
+
+    plantilla = relationship("PlantillaHorario", back_populates="secciones")
+    docente = relationship("Administrador")
+    sesiones = relationship(
+        "PlantillaSesion", back_populates="seccion", cascade="all, delete-orphan",
+        order_by="PlantillaSesion.dia, PlantillaSesion.hora_inicio",
+    )
+
+
+class PlantillaSesion(db.Model):
+    __tablename__ = "plantilla_sesion"
+    __table_args__ = (CheckConstraint("hora_inicio < hora_fin", name="ck_plantilla_sesion_horas"),)
+    id = db.Column(BIGINT, primary_key=True, autoincrement=True)
+    id_plantilla_seccion = db.Column(BIGINT, ForeignKey("plantilla_seccion.id", ondelete="CASCADE"), nullable=False, index=True)
+    dia = db.Column(db.SmallInteger, nullable=False)
+    hora_inicio = db.Column(db.Time, nullable=False)
+    hora_fin = db.Column(db.Time, nullable=False)
+    aula = db.Column(db.String(30))  # NULL = sin aula en la plantilla
+
+    seccion = relationship("PlantillaSeccion", back_populates="sesiones")
+
+
+# 21. AUDITORÍA DE ASIGNACIÓN DE DOCENTES: la llena SOLO el trigger trg_auditar_docente_seccion
+# (PostgreSQL) cada vez que cambia el docente de una sección. Sin llaves foráneas a propósito:
+# el registro se conserva aunque la sección o el docente se eliminen.
+class AuditoriaDocente(db.Model):
+    __tablename__ = "auditoria_docente"
+    id = db.Column(BIGINT, primary_key=True, autoincrement=True)
+    operacion = db.Column(db.String(10), nullable=False)  # INSERT | UPDATE | DELETE
+    id_seccion = db.Column(BIGINT, nullable=False, index=True)
+    cod_per_acad = db.Column(db.String(20))
+    cod_curso = db.Column(db.Integer)
+    cod_seccion = db.Column(db.String(10))
+    id_docente_anterior = db.Column(db.Integer)
+    id_docente_nuevo = db.Column(db.Integer)
+    usuario_bd = db.Column(db.String(63))
+    fecha = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
 
 
 # 15. METADATOS DE LA APLICACIÓN (versión del catálogo cargado, etc.)

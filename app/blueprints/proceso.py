@@ -22,6 +22,7 @@ from sqlalchemy.orm import selectinload
 from ..errors import ApiError, entero
 from ..extensions import db
 from ..fechas import hoy
+from ..plantillas import cursos_habilitados, exigir_habilitado
 from ..models import (
     DIAS,
     FASES,
@@ -338,6 +339,9 @@ def aplicar_sesiones(s, limpias):
 def aplicar_docente(s, docente):
     s.id_docente = docente.id_admin if docente else None
     s.docente = docente.nombre_docente if docente else SIN_ASIGNAR
+    # Se guarda de inmediato: si el trigger trg_validar_docente_seccion (PostgreSQL) rechaza al docente,
+    # el error aparece aquí con su mensaje y no más adelante dentro de otra consulta
+    db.session.flush()
 
 
 def aplicar_aula(s, aula, sesion=None):
@@ -426,7 +430,12 @@ def docentes():
                 c["secciones"] += 1
                 c["horas"] += sum((b.hora_fin.hour * 60 + b.hora_fin.minute - b.hora_inicio.hour * 60 - b.hora_inicio.minute) / 60 for b in s.bloques())
     lista = Administrador.query.filter_by(rol="docente", activo=True).order_by(Administrador.apellidos, Administrador.nombres).all()
-    return jsonify(docentes=[{**d.to_dict(), "nombre_docente": d.nombre_docente, **carga.get(d.id_admin, {"secciones": 0, "horas": 0})} for d in lista])
+    # Cursos que cada docente puede dictar: el selector de docentes de una sección muestra solo a los habilitados
+    habilitados = cursos_habilitados()
+    return jsonify(docentes=[
+        {**d.to_dict(), "nombre_docente": d.nombre_docente, "cursos": sorted(habilitados.get(d.id_admin, ())), **carga.get(d.id_admin, {"secciones": 0, "horas": 0})}
+        for d in lista
+    ])
 
 
 # ---------------------------------------------------------------------------
@@ -582,6 +591,7 @@ def asignar_docente(id_seccion):
         docente = Administrador.query.filter_by(id_admin=entero(id_docente, "id_docente"), rol="docente", activo=True).first()
         if not docente:
             raise ApiError("docente_no_encontrado", "El docente no existe o está inactivo.", 404)
+        exigir_habilitado(docente, s.curso)
         verificar_docente(s, docente.id_admin, secciones_periodo(periodo))
     aplicar_docente(s, docente)
     if proceso.fase >= 3:
@@ -746,6 +756,7 @@ def validar_propuesta(tipo, propuesta, s, periodo):
         d = Administrador.query.filter_by(id_admin=entero(propuesta.get("id_docente"), "id_docente", por_defecto=0), rol="docente", activo=True).first()
         if not d:
             raise ApiError("docente_no_encontrado", "Elige un docente válido.", 400)
+        exigir_habilitado(d, s.curso)
         return {"id_docente": d.id_admin, "docente": d.nombre_docente}
     if tipo == "aula":
         return {"aula": aula_valida(propuesta.get("aula"))}
@@ -899,6 +910,7 @@ def resolver(id_sol):
             d = Administrador.query.filter_by(id_admin=propuesta.get("id_docente"), rol="docente", activo=True).first()
             if not d:
                 raise ApiError("docente_no_encontrado", "El docente propuesto ya no está disponible.", 409)
+            exigir_habilitado(d, s.curso)
             verificar_docente(s, d.id_admin, todas)
             aplicar_docente(s, d)
         elif sol.tipo == "aula":

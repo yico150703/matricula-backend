@@ -38,6 +38,7 @@ from app.models import (
     SolicitudMensaje,
     AppMeta,
     CarritoItem,
+    PlantillaHorario,
     SeccionSesion,
     SolicitudPassword,
     Administrador,
@@ -143,6 +144,10 @@ def ensure_schema():
                 db.session.execute(db.text(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}"))
                 print(f"✓ Columna agregada: {table}.{name}")
     db.session.commit()
+    from app.logica_bd import instalar_logica_bd
+
+    if instalar_logica_bd():
+        print("✓ Funciones y triggers de PostgreSQL instalados (habilitación docente-curso y auditoría).")
 
 
 def ensure_admin():
@@ -296,6 +301,7 @@ def misma_persona(nombres, apellidos):
 
 def ensure_docentes():
     """Crea una cuenta de docente por cada profesor de los horarios oficiales y la vincula a sus secciones."""
+    from app.plantillas import habilitar
     from app.usuarios import base_usuario, correo_personal, separar_nombre_horario, usuario_disponible
 
     creados = 0
@@ -317,6 +323,8 @@ def ensure_docentes():
                 db.session.flush()
                 creados += 1
             cache[clave] = docente
+        # El docente del horario oficial queda habilitado para ese curso (el trigger lo exige)
+        habilitar(cache[clave].id_admin, s.cod_curso)
         s.id_docente = cache[clave].id_admin
     db.session.commit()
     if creados:
@@ -550,9 +558,70 @@ def main(argv=None):
         limpiar_periodo_automatico()
         secciones_electivos()
         aprobar_primer_ciclo()
+        habilitaciones_iniciales()
+        plantillas_iniciales()
         if reiniciado:
             crear_periodo_programacion(*PERIODO_PROGRAMACION)
         print("✓ Base de datos lista.")
+
+
+def _clave_carga():
+    # Se vuelve a ejecutar cuando cambia el catálogo o hay un reinicio de pruebas (ambos recrean cursos y secciones)
+    return f"{CATALOGO_VERSION}|{REINICIO_PRUEBAS}"
+
+
+def habilitaciones_iniciales():
+    """Una vez por catálogo: cada docente queda habilitado para los cursos que ya dicta en los horarios
+    cargados. Después, el Jefe de Departamento o el Director administran las habilitaciones."""
+    from app.plantillas import habilitar
+
+    meta = db.session.get(AppMeta, "habilitaciones_docentes")
+    if meta and meta.valor == _clave_carga():
+        return
+    nuevas = 0
+    pares = (
+        db.session.query(HorarioDCSeccion.id_docente, HorarioDCSeccion.cod_curso)
+        .join(HorarioCab, HorarioCab.id_horario == HorarioDCSeccion.id_horario)
+        .filter(HorarioDCSeccion.id_docente.isnot(None), HorarioCab.cod_fac == 1, HorarioCab.cod_esc == 1, HorarioCab.corr_pe == 1)
+        .distinct()
+        .all()
+    )
+    for id_docente, cod_curso in pares:
+        nuevas += habilitar(id_docente, cod_curso)
+    if meta:
+        meta.valor = _clave_carga()
+    else:
+        db.session.add(AppMeta(clave="habilitaciones_docentes", valor=_clave_carga()))
+    db.session.commit()
+    print(f"✓ Habilitaciones docente-curso tomadas de los horarios oficiales: {nuevas} nuevas.")
+
+
+def plantillas_iniciales():
+    """Una vez por catálogo: los horarios oficiales 2026-1 y 2026-2 quedan como plantillas listas para usar."""
+    from app.plantillas import guardar_desde_periodo
+
+    meta = db.session.get(AppMeta, "plantillas_oficiales")
+    if meta and meta.valor == _clave_carga():
+        return
+    creadas = []
+    for _uid, cod, _ini, _fin in PERIODOS:
+        periodo = PeriodoAcademico.query.filter_by(cod_per_acad=cod).first()
+        nombre = f"Horario oficial {cod}"
+        if not periodo or PlantillaHorario.query.filter_by(nombre=nombre).first():
+            continue
+        try:
+            guardar_desde_periodo(periodo, nombre, f"Programación oficial de la escuela en {cod}: horarios, aulas y docentes.")
+            creadas.append(nombre)
+        except Exception as exc:  # p. ej. el período no tiene secciones
+            db.session.rollback()
+            print(f"! No se creó la plantilla {nombre}: {getattr(exc, 'detail', exc)}")
+    if meta:
+        meta.valor = _clave_carga()
+    else:
+        db.session.add(AppMeta(clave="plantillas_oficiales", valor=_clave_carga()))
+    db.session.commit()
+    if creadas:
+        print(f"✓ Plantillas de horario creadas: {', '.join(creadas)}.")
 
 
 def _hora(texto):
