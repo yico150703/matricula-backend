@@ -34,6 +34,7 @@ from ..models import (
     HorarioDCurso,
     HorarioDet,
     PeriodoAcademico,
+    PlantillaHorario,
     ProcesoHorario,
     SeccionSesion,
     SolicitudCambio,
@@ -196,6 +197,23 @@ def seccion_dict(s, curso=None):
     }
 
 
+PASOS_PLANTILLA = ("horarios", "docentes", "aulas")
+
+
+def pasos_hechos(proceso):
+    return [p for p in (proceso.plantilla_pasos or "").split(",") if p in PASOS_PLANTILLA]
+
+
+def ruta_plantilla(proceso):
+    """La plantilla que eligió el Jefe y qué partes ya se aplicaron: el Director y el Asistente la ven sugerida."""
+    if not proceso.id_plantilla:
+        return None
+    plantilla = db.session.get(PlantillaHorario, proceso.id_plantilla)
+    if plantilla is None:
+        return None
+    return {"id": plantilla.id, "nombre": plantilla.nombre, "pasos": pasos_hechos(proceso)}
+
+
 def serializar_proceso(proceso, user=None):
     periodo = proceso.periodo
     secciones = secciones_periodo(periodo)
@@ -224,6 +242,7 @@ def serializar_proceso(proceso, user=None):
         "matricula_abierta": proceso.fase in (5, 6),
         "historial": list(reversed(json.loads(proceso.historial or "[]")))[:20],
         "conteo": conteo,
+        "plantilla": ruta_plantilla(proceso),
         "solicitudes_pendientes": pendientes,
         **fechas(periodo),
     }
@@ -679,6 +698,24 @@ def accion(id_periodo):
         cambiar_fase(proceso, 4, user, "Publicó los horarios para la confirmación de los docentes")
         db.session.flush()
         avanzar_si_todos_confirmaron(proceso, periodo, user)
+    elif acc == "confirmar_pendientes":
+        # El Director confirma en nombre de los docentes que aún no lo hicieron (los reportes y solicitudes abiertas se respetan)
+        exigir("director", (4,))
+        pendientes = [s for s in secciones if s.estado_docente == "pendiente"]
+        for s in pendientes:
+            s.estado_docente = "confirmado"
+        registrar(proceso, user, f"Confirmó en nombre de los docentes {len(pendientes)} secciones pendientes")
+        db.session.flush()
+        if not avanzar_si_todos_confirmaron(proceso, periodo, user):
+            observadas = sum(1 for s in secciones if s.estado_docente == "observado")
+            abiertas = SolicitudCambio.query.filter_by(id_periodo=periodo.unique_id, estado="pendiente").count()
+            db.session.commit()
+            raise ApiError(
+                "faltan_confirmaciones",
+                f"Se confirmaron {len(pendientes)} secciones, pero la matrícula no se abrió: hay {observadas} secciones observadas por sus docentes "
+                f"y {abiertas} solicitudes de cambio por responder. Resuélvelas en «Solicitudes».",
+                409,
+            )
     elif acc == "establecer":
         exigir("director", (4,))
         pendientes = [s for s in secciones if s.estado_docente != "confirmado"]

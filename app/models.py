@@ -551,6 +551,9 @@ class ProcesoHorario(db.Model):
     observacion = db.Column(db.String(500))  # p. ej. motivo de devolución al jefe
     actualizado_en = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
     historial = db.Column(db.Text, nullable=False, default="[]")  # JSON: [{fase, fecha, usuario, accion}]
+    # Ruta de plantilla: la que eligió el Jefe se sugiere al Director (docentes) y al Asistente (aulas)
+    id_plantilla = db.Column(BIGINT)  # sin FK: si la plantilla se elimina, la ruta simplemente se pierde
+    plantilla_pasos = db.Column(db.String(60), nullable=False, default="", server_default="")  # "horarios,docentes,aulas"
 
     periodo = relationship("PeriodoAcademico")
 

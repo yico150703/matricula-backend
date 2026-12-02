@@ -147,6 +147,7 @@ def eliminar(id_plantilla):
     if user.rol not in ("jefe", "admin") and p.id_autor != user.id_admin:
         raise ApiError("acceso_denegado", "Solo quien creó la plantilla, el Jefe de Departamento o el administrador pueden eliminarla.", 403)
     nombre = p.nombre
+    ProcesoHorario.query.filter_by(id_plantilla=p.id).update({ProcesoHorario.id_plantilla: None, ProcesoHorario.plantilla_pasos: ""}, synchronize_session=False)
     db.session.delete(p)
     db.session.commit()
     return jsonify(message=f"Plantilla «{nombre}» eliminada.")
@@ -325,6 +326,18 @@ def aplicar_aulas(periodo, proceso, plantilla, sobrescribir, user):
     return asignadas, omitidas, f"Se asignaron aulas a {asignadas} sesiones de clase desde «{plantilla.nombre}»."
 
 
+PARTE_DE_ROL = {"jefe": "horarios", "director": "docentes", "asistente": "aulas"}
+
+
+def marcar_ruta(proceso, plantilla, parte):
+    """Recuerda la plantilla usada para sugerirla en las fases siguientes. Si el Jefe elige otra, la ruta empieza de nuevo."""
+    hechos = [] if parte == "horarios" or proceso.id_plantilla != plantilla.id else [x for x in (proceso.plantilla_pasos or "").split(",") if x]
+    if parte not in hechos:
+        hechos.append(parte)
+    proceso.id_plantilla = plantilla.id
+    proceso.plantilla_pasos = ",".join(hechos)
+
+
 @bp.post("/proceso/<int:id_periodo>/plantillas/<int:id_plantilla>/aplicar")
 @roles_required(*GESTORES)
 def aplicar(id_periodo, id_plantilla):
@@ -350,6 +363,7 @@ def aplicar(id_periodo, id_plantilla):
     else:
         fases = {"jefe": "1 (horarios)", "director": "2 (docentes)", "asistente": "3 (aulas)"}
         raise ApiError("fase_incorrecta", f"Solo puedes aplicar una plantilla en la fase {fases.get(rol, '?')}. Ahora estamos en la fase {fase}.", 409)
+    marcar_ruta(proceso, plantilla, PARTE_DE_ROL[rol])
     db.session.commit()
     return jsonify(message=mensaje, aplicadas=hechas, omitidas=omitidas)
 

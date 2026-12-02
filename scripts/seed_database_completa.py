@@ -114,6 +114,10 @@ NEW_COLUMNS = {
         "apellidos": "VARCHAR(150)",
         "cuenta_prueba": "BOOLEAN NOT NULL DEFAULT FALSE",
     },
+    "proceso_horario": {
+        "id_plantilla": "BIGINT",
+        "plantilla_pasos": "VARCHAR(60) NOT NULL DEFAULT ''",
+    },
     "matricula_detalle": {
         "n1": "NUMERIC(4,2)",
         "n2": "NUMERIC(4,2)",
@@ -354,6 +358,37 @@ def ensure_procesos():
     db.session.commit()
 
 
+def recuperar_rutas_plantilla():
+    """Procesos iniciados antes de la ruta de plantillas: la deduce del historial («Aplicó los horarios de la plantilla «X»»)
+    para que el Director y el Asistente la vean sugerida."""
+    import re as _re
+
+    partes = {"horarios": "horarios", "docentes": "docentes", "aulas": "aulas"}
+    patron = _re.compile(r"Aplicó (?:los |las )?(horarios|docentes|aulas) de la plantilla «(.+?)»")
+    cambios = 0
+    for proceso in ProcesoHorario.query.filter(ProcesoHorario.id_plantilla.is_(None), ProcesoHorario.fase < 7).all():
+        plantilla, pasos = None, []
+        for h in json.loads(proceso.historial or "[]"):
+            m = patron.search(h.get("accion", ""))
+            if not m:
+                continue
+            candidata = PlantillaHorario.query.filter_by(nombre=m.group(2)).first()
+            if not candidata:
+                continue
+            parte = partes[m.group(1)]
+            if parte == "horarios" or (plantilla and candidata.id != plantilla.id):
+                plantilla, pasos = candidata, []
+            plantilla = plantilla or candidata
+            if parte not in pasos:
+                pasos.append(parte)
+        if plantilla:
+            proceso.id_plantilla, proceso.plantilla_pasos = plantilla.id, ",".join(pasos)
+            cambios += 1
+    if cambios:
+        db.session.commit()
+        print(f"✓ Ruta de plantilla recuperada en {cambios} proceso(s).")
+
+
 def limpiar_periodo_automatico():
     """Una sola vez: las versiones anteriores creaban solas el 2027-1 para probar. Ahora lo crea el administrador,
     así que ese período de prueba se elimina si aún no tiene matrículas ni actas."""
@@ -484,56 +519,6 @@ def crear_periodo_programacion(cod, inicio):
     print(f"✓ Período {cod} en programación (fase 1): clases del {ini.isoformat()} al {fin.isoformat()}.")
 
 
-COMPLETAR_PERIODO = "2027-1"
-
-
-def completar_periodo_matricula(cod=COMPLETAR_PERIODO):
-    """Una sola vez: deja el período listo para matricular (fase 5) aplicando la plantilla oficial del mismo
-    tipo de semestre, igual que lo harían el Jefe (horarios), el Director (docentes) y el Asistente (aulas).
-    Las secciones que ya existan se conservan; solo se completan docentes y aulas vacíos."""
-    from app.blueprints.plantillas import aplicar_aulas, aplicar_docentes, aplicar_horarios
-    from app.blueprints.proceso import cambiar_fase, obtener_proceso, secciones_periodo
-    from app.plantillas import tipo_semestre
-
-    clave = f"completar_{cod}"
-    if db.session.get(AppMeta, clave):
-        return
-    if not PeriodoAcademico.query.filter_by(cod_per_acad=cod).first():
-        crear_periodo_programacion(*PERIODO_PROGRAMACION)
-    periodo = PeriodoAcademico.query.filter_by(cod_per_acad=cod).first()
-    proceso = obtener_proceso(periodo)
-    if proceso.fase >= 5:
-        db.session.add(AppMeta(clave=clave, valor="ya estaba abierto"))
-        db.session.commit()
-        return
-    tipo = tipo_semestre(periodo)
-    plantilla = (
-        PlantillaHorario.query.filter_by(nombre=f"Horario oficial 2026-{tipo}").first()
-        or PlantillaHorario.query.filter_by(tipo_semestre=tipo).order_by(PlantillaHorario.id).first()
-    )
-    if not plantilla:
-        print(f"! No se completó {cod}: no hay una plantilla del semestre {tipo}.")
-        return
-    admin = Administrador.query.filter_by(rol="admin").order_by(Administrador.id_admin).first()
-
-    if not secciones_periodo(periodo):
-        creadas, _, _ = aplicar_horarios(periodo, proceso, plantilla, False, admin)
-        db.session.flush()
-        print(f"✓ {cod}: {creadas} secciones creadas desde «{plantilla.nombre}».")
-    proceso.fase = 2  # el Director asigna docentes en la fase 2
-    docentes, _, _ = aplicar_docentes(periodo, proceso, plantilla, False, admin)
-    db.session.flush()
-    aulas, _, _ = aplicar_aulas(periodo, proceso, plantilla, False, admin)
-    db.session.flush()
-    for s in secciones_periodo(periodo):
-        s.estado_docente = "confirmado"
-    proceso.confirmado_jefe = proceso.confirmado_director = True
-    cambiar_fase(proceso, 5, admin, f"Período completado con la plantilla «{plantilla.nombre}» y matrícula abierta")
-    db.session.add(AppMeta(clave=clave, valor="hecho"))
-    db.session.commit()
-    print(f"✓ {cod} listo para matricular (fase 5): {docentes} docentes y {aulas} aulas asignados desde «{plantilla.nombre}».")
-
-
 def secciones_electivos():
     """Una sola vez: los electivos tienen una única sección, la E (la v2 del catálogo los había pasado a A)."""
     meta = db.session.get(AppMeta, "electivos_seccion_e")
@@ -610,9 +595,9 @@ def main(argv=None):
         aprobar_primer_ciclo()
         habilitaciones_iniciales()
         plantillas_iniciales()
+        recuperar_rutas_plantilla()
         if reiniciado:
             crear_periodo_programacion(*PERIODO_PROGRAMACION)
-        completar_periodo_matricula()
         print("✓ Base de datos lista.")
 
 
