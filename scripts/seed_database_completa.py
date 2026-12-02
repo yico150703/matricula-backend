@@ -409,13 +409,14 @@ def limpiar_periodo_automatico():
     db.session.commit()
 
 
-# Reinicio de pruebas: se ejecuta UNA sola vez por cada valor de REINICIO_PRUEBAS. Deja la base así:
+# Reinicio de pruebas: se ejecuta UNA sola vez por cada valor de REINICIO_PRUEBAS. Deja la base así
+# (el alumno de prueba 20260001 queda con los ciclos I y II aprobados; los demás alumnos, con el ciclo I):
 #   2026-1  cerrado (fase 7)
 #   2026-2  matrícula de alumnos abierta (fase 5) con los horarios oficiales
 #   2027-1  en programación (fase 1): el Jefe de Departamento arma los horarios desde cero
 # Borra matrículas, notas, actas, carritos y solicitudes de cambio; conserva alumnos y cuentas del personal.
 # Para repetirlo más adelante basta con cambiar REINICIO_PRUEBAS y volver a desplegar.
-REINICIO_PRUEBAS = "2026-10-07"
+REINICIO_PRUEBAS = "2026-12-02"
 PERIODO_PROGRAMACION = ("2027-1", date(2027, 3, 15))
 
 
@@ -468,8 +469,11 @@ def aprobar_primer_ciclo():
     alumnos = Alumno.query.all()
     registrados = 0
     for alumno in alumnos:
-        cursos = Curso.query.filter_by(cod_fac=alumno.cod_fac, cod_esc=alumno.cod_esc, corr_pe=alumno.corr_pe, semestre=1).filter(
-            Curso.mencion_electiva.is_(None)
+        # El alumno de prueba de la pantalla de inicio ya terminó los ciclos I y II
+        ciclos = (1, 2) if alumno.cod_alumno == ALUMNO_DEMO[0] else (1,)
+        cursos = Curso.query.filter(
+            Curso.cod_fac == alumno.cod_fac, Curso.cod_esc == alumno.cod_esc, Curso.corr_pe == alumno.corr_pe,
+            Curso.semestre.in_(ciclos), Curso.mencion_electiva.is_(None),
         ).all()
         aprobados = {
             cod for (cod,) in db.session.query(HorarioDCSeccion.cod_curso)
@@ -498,7 +502,7 @@ def aprobar_primer_ciclo():
     else:
         db.session.add(AppMeta(clave="primer_ciclo_aprobado", valor=REINICIO_PRUEBAS))
     db.session.commit()
-    print(f"✓ Ciclo I aprobado para {len(alumnos)} alumnos ({registrados} notas históricas de {NOTA_PRIMER_CICLO}).")
+    print(f"✓ Ciclo I aprobado para {len(alumnos)} alumnos y ciclo II para {ALUMNO_DEMO[0]} ({registrados} notas históricas de {NOTA_PRIMER_CICLO}).")
 
 
 def crear_periodo_programacion(cod, inicio):
